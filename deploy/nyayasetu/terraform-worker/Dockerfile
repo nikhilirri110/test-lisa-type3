@@ -1,6 +1,10 @@
 FROM hashicorp/terraform:1.9.8 AS terraform
 
 FROM node:22-bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && update-ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 ENV NODE_ENV=production \
     HOME=/tmp \
     TYPE3_TERRAFORM_ROOT=/opt/nyayasetu/terraform \

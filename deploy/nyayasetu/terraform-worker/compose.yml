@@ -13,7 +13,7 @@ services:
     pids_limit: 128
     mem_limit: 1g
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=1g
+      - /tmp:rw,exec,nosuid,size=1g
     environment:
       TYPE3_LISTEN_HOST: 0.0.0.0
       TYPE3_LISTEN_PORT: 8798

@@ -77,7 +77,7 @@ export function createTerraformExecutor({
         );
         await writeFile(
           path.join(workspace, 'worker-backend.tf'),
-          'terraform { backend "gcs" {} }\n',
+          'terraform {\n  backend "gcs" {}\n}\n',
           { mode: 0o600, flag: 'wx' },
         );
         await writeFile(
@@ -147,6 +147,13 @@ export function createTerraformExecutor({
         throw new Error('unsupported_operation');
       } catch (error) {
         if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw new Error('lease_lost');
+        const stderr = typeof error?.stderr === 'string' ? error.stderr : '';
+        console.error(JSON.stringify({
+          event: 'type3_terraform_diagnostic',
+          error_name: error?.name || '',
+          exit_code: error?.code ?? '',
+          stderr: stderr.slice(-6000)
+        }));
         if (error?.message && /^[a-z0-9_]+$/.test(error.message)) throw error;
         throw new Error('terraform_operation_failed');
       } finally {

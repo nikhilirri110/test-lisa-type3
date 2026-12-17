@@ -95,7 +95,7 @@ async function start() {
     password: config.pbPassword,
   });
   const locks = new GcsLockStore({ bucket: config.stateBucket });
-  const secretManager = new GcpSecretManager();
+  const secretManager = new GcpSecretManager({});
   const terraform = createTerraformExecutor({
     terraformRoot: config.terraformRoot,
     workRoot: config.workRoot,
