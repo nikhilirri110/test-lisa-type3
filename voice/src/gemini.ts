@@ -3,21 +3,9 @@
 // up to 24 h), no Google Search grounding, no request logging. The provider
 // never logs audio, transcripts or tool payloads.
 import WebSocket from 'ws';
-import { GoogleAuth } from 'google-auth-library';
 import type { LiveEvent, LiveProvider, LiveSetup } from './provider.js';
 import { config } from './config.js';
-
-const auth = new GoogleAuth({
-  keyFile: config.gcpKeyFile || undefined,
-  scopes: ['https://www.googleapis.com/auth/cloud-platform'],
-});
-
-async function accessToken(): Promise<string> {
-  const client = await auth.getClient();
-  const { token } = await client.getAccessToken();
-  if (!token) throw new Error('No Google access token (check GOOGLE_APPLICATION_CREDENTIALS)');
-  return token;
-}
+import { accessToken } from './auth.js';
 
 function endpoint(location: string): string {
   const host =

@@ -4,11 +4,42 @@ import { chmod, cp, mkdtemp, mkdir, readdir, rm, writeFile } from 'node:fs/promi
 import { isIP } from 'node:net';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { TYPE3_PROJECT_ID, TYPE3_REGION, TYPE3_ZONE, type3StatePrefix } from './config.mjs';
+import { TYPE3_PROJECT_ID, TYPE3_REGION, TYPE3_ZONE, firmOwnership, type3StatePrefix } from './config.mjs';
+import { impersonatingTokenProvider, isServiceAccountEmail } from './gcp-auth.mjs';
 
 const execFileAsync = promisify(execFile);
 const SOURCE_FILES = ['main.tf', 'variables.tf', 'outputs.tf', 'versions.tf', '.terraform.lock.hcl'];
 const TARGET_SECRET_ID = (slug) => `${slug}-base-env`;
+
+/**
+ * Which project, region, zone, and identity one firm's Terraform run uses.
+ * The firm record was verified before this point, so these values are already
+ * known-good; this function keeps them in one place instead of scattering
+ * constants through the run. It repeats the two checks that matter if that
+ * verification were ever bypassed: never our own project, never a missing
+ * identity.
+ */
+export function deploymentTarget(firm) {
+  const ownership = firmOwnership(firm);
+  const projectId = String(firm.gcp_project_id || '');
+  if (ownership === 'nyayasetu' && projectId !== TYPE3_PROJECT_ID) {
+    throw new Error('firm_job_mismatch');
+  }
+  const serviceAccountEmail = ownership === 'customer' ? String(firm.customer_service_account_email || '') : '';
+  if (
+    ownership === 'customer'
+    && (projectId === TYPE3_PROJECT_ID || !projectId || !isServiceAccountEmail(serviceAccountEmail))
+  ) {
+    throw new Error('firm_job_mismatch');
+  }
+  return {
+    ownership,
+    projectId,
+    region: firm.gcp_region || TYPE3_REGION,
+    zone: firm.gcp_zone || TYPE3_ZONE,
+    serviceAccountEmail,
+  };
+}
 
 export function createTerraformExecutor({
   terraformRoot,
@@ -21,6 +52,7 @@ export function createTerraformExecutor({
   secretManager,
   runCommand = execFileAsync,
   checkHealth = waitForApplicationHealth,
+  verifyAccess = null,
 }) {
   return {
     async run(operation, firm, firmId, statePrefix, signal, onPhase = async () => {}) {
@@ -32,6 +64,14 @@ export function createTerraformExecutor({
       if (!letsencryptEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(letsencryptEmail)) {
         throw new Error('missing_worker_configuration');
       }
+
+      const target = deploymentTarget(firm);
+      if (target.ownership === 'customer' && operation !== 'status' && verifyAccess) {
+        // Fail with a precise code, not a half-finished Terraform run, when the
+        // customer has revoked the grant or the project is gone.
+        await verifyAccess(target);
+      }
+
       return this.runTerraform(operation, firm, statePrefix, signal, {
         terraformRoot,
         workRoot,
@@ -44,6 +84,7 @@ export function createTerraformExecutor({
         runCommand,
         checkHealth,
         onPhase,
+        target,
       });
     },
 
@@ -60,6 +101,7 @@ export function createTerraformExecutor({
         runCommand,
         checkHealth,
         onPhase,
+        target,
       } = options;
       const workspace = await mkdtemp(path.join(workRoot, `${firm.id}-`));
       try {
@@ -82,7 +124,7 @@ export function createTerraformExecutor({
         );
         await writeFile(
           path.join(workspace, 'worker.auto.tfvars.json'),
-          JSON.stringify(terraformVariables(firm, letsencryptEmail, workerServiceAccountEmail, gitRef)),
+          JSON.stringify(terraformVariables(firm, letsencryptEmail, workerServiceAccountEmail, gitRef, target)),
           { mode: 0o600, flag: 'wx' },
         );
 
@@ -121,15 +163,20 @@ export function createTerraformExecutor({
 
           await onPhase('secret_upload');
           const secretId = TARGET_SECRET_ID(firm.sub);
-          if (!await secretManager.hasEnabledVersion(TYPE3_PROJECT_ID, secretId)) {
-            const payload = await secretManager.readSource(sourceBaseEnvSecret);
+          // Customer-owned secrets are written by the customer's own account, so
+          // the central worker never needs standing access to that project.
+          const manager = target.ownership === 'customer'
+            ? secretManager.withTokenProvider(impersonatingTokenProvider(target.serviceAccountEmail))
+            : secretManager;
+          if (!await manager.hasEnabledVersion(target.projectId, secretId)) {
+            const payload = await manager.readSource(sourceBaseEnvSecret);
             try {
-              await secretManager.addVersion(TYPE3_PROJECT_ID, secretId, payload);
+              await manager.addVersion(target.projectId, secretId, payload);
             } finally {
               payload.fill(0);
             }
           }
-          if (!await secretManager.hasEnabledVersion(TYPE3_PROJECT_ID, secretId)) {
+          if (!await manager.hasEnabledVersion(target.projectId, secretId)) {
             throw new Error('secret_version_missing');
           }
 
@@ -147,11 +194,13 @@ export function createTerraformExecutor({
         throw new Error('unsupported_operation');
       } catch (error) {
         if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw new Error('lease_lost');
+        if (error?.kind === 'signal') throw new Error('lease_lost');
         const stderr = typeof error?.stderr === 'string' ? error.stderr : '';
         console.error(JSON.stringify({
           event: 'type3_terraform_diagnostic',
           error_name: error?.name || '',
           exit_code: error?.code ?? '',
+          ownership: options.target?.ownership || 'nyayasetu',
           stderr: stderr.slice(-6000)
         }));
         if (error?.message && /^[a-z0-9_]+$/.test(error.message)) throw error;
@@ -163,35 +212,71 @@ export function createTerraformExecutor({
   };
 }
 
-async function waitForApplicationHealth(firmUrl, signal) {
-  const deadline = Date.now() + 30 * 60_000;
+/**
+ * Polls the firm until the app answers and its voice gateway reports usable
+ * Google credentials. Both are required: a VM whose voice agent cannot reach
+ * Vertex is not a finished deployment, and must not be reported as one.
+ *
+ * Returns quietly on success. Otherwise the caller gets the precise failure:
+ * application_health_timeout (the app never answered), voice_health_timeout
+ * (the gateway never became ready) or voice_credentials_unavailable (the
+ * gateway is up but Application Default Credentials did not work).
+ */
+export async function waitForApplicationHealth(firmUrl, signal, options = {}) {
+  const {
+    timeoutMs = 30 * 60_000,
+    intervalMs = 10_000,
+    requestTimeoutMs = 10_000,
+    fetchImpl = fetch,
+  } = options;
+  const deadline = Date.now() + timeoutMs;
+  let appReady = false;
+  let voice = 'unknown';
   while (Date.now() < deadline) {
     if (signal?.aborted) throw new Error('lease_lost');
-    try {
-      const requestSignal = signal
-        ? AbortSignal.any([signal, AbortSignal.timeout(10_000)])
-        : AbortSignal.timeout(10_000);
-      const response = await fetch(`${firmUrl}/api/version`, { signal: requestSignal });
-      if (response.status === 200) return;
-    } catch {
-      if (signal?.aborted) throw new Error('lease_lost');
+    const requestSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(requestTimeoutMs)])
+      : AbortSignal.timeout(requestTimeoutMs);
+    if (!appReady) {
+      try {
+        const response = await fetchImpl(`${firmUrl}/api/version`, { signal: requestSignal });
+        appReady = response.status === 200;
+      } catch {
+        if (signal?.aborted) throw new Error('lease_lost');
+      }
+    }
+    if (appReady) {
+      try {
+        const response = await fetchImpl(`${firmUrl}/voice/healthz`, { signal: requestSignal });
+        if (response.status === 200) {
+          const body = await response.json().catch(() => ({}));
+          if (body?.credentials === 'ok') return;
+          voice = 'missing';
+        }
+      } catch {
+        if (signal?.aborted) throw new Error('lease_lost');
+      }
     }
     try {
-      if (signal) await delay(10_000, undefined, { signal });
-      else await delay(10_000);
+      if (signal) await delay(intervalMs, undefined, { signal });
+      else await delay(intervalMs);
     } catch {
       throw new Error('lease_lost');
     }
   }
-  throw new Error('application_health_timeout');
+  if (!appReady) throw new Error('application_health_timeout');
+  throw new Error(voice === 'missing' ? 'voice_credentials_unavailable' : 'voice_health_timeout');
 }
 
-function terraformVariables(firm, letsencryptEmail, workerServiceAccountEmail, gitRef) {
+function terraformVariables(firm, letsencryptEmail, workerServiceAccountEmail, gitRef, target) {
   return {
-    project_id: TYPE3_PROJECT_ID,
-    worker_service_account_email: workerServiceAccountEmail || '',
-    region: TYPE3_REGION,
-    zone: TYPE3_ZONE,
+    project_id: target.projectId,
+    // Customer-owned: the module grants the customer's own deployment account
+    // the two secret permissions the upload needs, so no Nyaya Setu identity is
+    // granted anything inside the customer project beyond impersonation.
+    worker_service_account_email: target.serviceAccountEmail || workerServiceAccountEmail || '',
+    region: target.region,
+    zone: target.zone,
     firm_slug: firm.sub,
     firm_name: firm.name,
     admin_email: firm.admin_email,
@@ -201,6 +286,9 @@ function terraformVariables(firm, letsencryptEmail, workerServiceAccountEmail, g
     letsencrypt_email: letsencryptEmail,
     git_ref: gitRef || 'dev',
     ssh_iap_only: true,
+    deployment_ownership: target.ownership,
+    impersonate_service_account: target.serviceAccountEmail,
+    grant_vm_aiplatform_role: true,
   };
 }
 

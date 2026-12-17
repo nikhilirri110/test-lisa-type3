@@ -1,12 +1,35 @@
 
 variable "project_id" {
   type        = string
-  description = "GCP project ID"
+  description = "GCP project ID: the Nyaya Setu project, or the customer's own project"
+}
+
+variable "deployment_ownership" {
+  type        = string
+  default     = "nyayasetu"
+  description = "Who owns the target project: nyayasetu (managed) or customer (customer-owned GCP). Labels only; it never changes which project is used."
+
+  validation {
+    condition     = contains(["nyayasetu", "customer"], var.deployment_ownership)
+    error_message = "deployment_ownership must be nyayasetu or customer."
+  }
+}
+
+variable "impersonate_service_account" {
+  type        = string
+  default     = ""
+  description = "Customer-owned deployments only: the customer service account Terraform runs as. Empty means the worker's own identity (Nyaya Setu managed GCP)."
+  nullable    = false
+
+  validation {
+    condition     = var.impersonate_service_account == "" || can(regex("^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\\.iam\\.gserviceaccount\\.com$", var.impersonate_service_account))
+    error_message = "impersonate_service_account must be a service account email, or empty for a managed deployment."
+  }
 }
 
 variable "worker_service_account_email" {
   type        = string
-  description = "Attached Type 3 worker identity granted access only to this firm's base.env secret"
+  description = "Identity granted access only to this firm's base.env secret. Managed: the Nyaya Setu worker. Customer-owned: the customer deployment service account."
 }
 
 variable "region" {
@@ -101,4 +124,10 @@ variable "license_expires_on" {
 variable "monthly_ai_budget_inr" {
   type    = number
   default = 0
+}
+
+variable "grant_vm_aiplatform_role" {
+  type        = bool
+  default     = true
+  description = "Grant the firm VM's service account roles/aiplatform.user so the voice agent, transcription and Gemini models work through ADC. The deployment identity needs resourcemanager.projects.getIamPolicy and setIamPolicy for this binding."
 }

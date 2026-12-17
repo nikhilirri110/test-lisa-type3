@@ -4,7 +4,8 @@
 //                Names already known (client, parties, people at the firm) go
 //                in as custom vocabulary, so they come back spelled right.
 //                Vertex serves it from the "global" endpoint only (no India
-//                region yet). Needs GOOGLE_APPLICATION_CREDENTIALS.
+//                region yet). Uses the key file when one is configured, and
+//                the VM's attached service account (ADC) otherwise.
 //   whisper-asr  the local Whisper service in docker-compose.v5.yml (default in
 //                development), so audio never leaves the machine.
 //   openai       any OpenAI-compatible /v1/audio/transcriptions endpoint
@@ -21,7 +22,7 @@ import { spawn } from 'node:child_process';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { gcpKey, gcpToken } from './gcp';
+import { gcpConfigured, gcpKey, gcpToken } from './gcp';
 
 const PROVIDER = (process.env.TRANSCRIBE_PROVIDER || 'whisper-asr').toLowerCase();
 const URL_ = (process.env.TRANSCRIBE_URL || 'http://127.0.0.1:9002').replace(/\/$/, '');
@@ -110,8 +111,7 @@ function mimeFor(audio: Blob, filename: string) {
 }
 
 async function geminiTranscribe(audio: Blob, filename: string, opts: { prompt?: string; language?: string; timeoutMs?: number }): Promise<Transcript> {
-  const key = gcpKey();
-  if (!key) throw new TranscribeUnavailable('Transcription is not configured on this server (GOOGLE_APPLICATION_CREDENTIALS).');
+  if (!gcpConfigured()) throw new TranscribeUnavailable('Transcription is not configured on this server (no Google credentials).');
   const vocabulary = vocabularyFrom(opts.prompt || '');
   const deadline = Date.now() + (opts.timeoutMs ?? 30 * 60 * 1000);
   const mime = mimeFor(audio, filename);
@@ -130,7 +130,7 @@ async function geminiTranscribe(audio: Blob, filename: string, opts: { prompt?: 
   for (const p of parts) {
     const left = deadline - Date.now();
     if (left <= 0) throw new Error('Transcription took too long. Try a shorter recording.');
-    const r = await geminiOnce(p.data, p.mime, vocabulary, opts.language, left, gcpProject(key));
+    const r = await geminiOnce(p.data, p.mime, vocabulary, opts.language, left, gcpProject());
     texts.push(r.text);
     seconds += r.seconds;
   }
@@ -138,7 +138,11 @@ async function geminiTranscribe(audio: Blob, filename: string, opts: { prompt?: 
   return { text, segments: [], language: opts.language, duration: Math.round(seconds) };
 }
 
-const gcpProject = (key: { project_id?: string } | null) => key?.project_id || process.env.VOICE_GCP_PROJECT || '';
+// A key file carries its own project. With ADC there is none, so the firm's
+// project comes from the container environment (VOICE_GCP_PROJECT, which the
+// firm Compose file sets to GCP_PROJECT and the Type 3 startup script pins to
+// the VM's own project).
+const gcpProject = () => gcpKey()?.project_id || process.env.VOICE_GCP_PROJECT || '';
 
 async function geminiOnce(data: Buffer, mimeType: string, vocabulary: string[], language: string | undefined, timeoutMs: number, project: string, attempt = 1): Promise<{ text: string; seconds: number }> {
   if (!project) throw new TranscribeUnavailable('Transcription is not configured on this server (no Google Cloud project).');
@@ -365,9 +369,8 @@ export async function transcribeDiarized(audio: Blob, filename: string, opts: Di
 }
 
 async function geminiDiarize(audio: Blob, filename: string, opts: DiarizeOptions, offset: number): Promise<DiarizedTranscript> {
-  const key = gcpKey();
-  if (!key) throw new TranscribeUnavailable('Transcription is not configured on this server (GOOGLE_APPLICATION_CREDENTIALS).');
-  const project = gcpProject(key);
+  if (!gcpConfigured()) throw new TranscribeUnavailable('Transcription is not configured on this server (no Google credentials).');
+  const project = gcpProject();
   if (!project) throw new TranscribeUnavailable('Transcription is not configured on this server (no Google Cloud project).');
   const deadline = Date.now() + (opts.timeoutMs ?? 10 * 60 * 1000);
   const mime = mimeFor(audio, filename);

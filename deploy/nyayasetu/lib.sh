@@ -2,7 +2,8 @@
 # Everything lives under $NS_HOME (default /opt/nyayasetu):
 #   src/             the v5-India source (built from here); src/.ns-version names it
 #   base.env         secrets shared by every firm (AI keys, SMTP, GCP, backups)
-#   secrets/gcp.json Google service account (voice, transcription)
+#   secrets/gcp.json Google service account (Type 1/2 only; a Type 3 VM uses its
+#                    attached service account instead and has no key file)
 #   console/.env     the console's own settings
 #   firms/<sub>/.env one firm (mode 600): NS_VERSION, secrets, NS_CONSOLE_KEY
 #   versions         built versions, newest first
@@ -37,7 +38,15 @@ free_kb() { df -Pk "$NS_HOME" | awk 'NR==2{print $4}'; }
 
 compose_firm() {
   local sub="$1"; shift
-  docker compose -p "ns-$sub" -f "$NS_DIR/firm.compose.yml" --env-file "$NS_HOME/base.env" --env-file "$(firm_env "$sub")" "$@"
+  local files=(-f "$NS_DIR/firm.compose.yml")
+  # A Type 3 VM authenticates with its attached service account (ADC) and has
+  # no key file. The startup script leaves this marker, so the overlay applies
+  # to every command that touches the firm, on the first boot and later.
+  if [ -f "$NS_HOME/.gcp-adc" ]; then
+    [ -f "$NS_DIR/firm.type3.compose.yml" ] || die "$NS_DIR/firm.type3.compose.yml is missing from the source checkout"
+    files+=(-f "$NS_DIR/firm.type3.compose.yml")
+  fi
+  docker compose -p "ns-$sub" "${files[@]}" --env-file "$NS_HOME/base.env" --env-file "$(firm_env "$sub")" "$@"
 }
 
 net_connect() { # network container: idempotent

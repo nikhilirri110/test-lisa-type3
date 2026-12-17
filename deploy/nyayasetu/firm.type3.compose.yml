@@ -1,0 +1,42 @@
+# Nyaya Setu: Type 3 (dedicated VM) overlay for firm.compose.yml.
+#
+# Type 1 and Type 2 keep using a service-account key file at
+# $NS_HOME/secrets/gcp.json, so the shared file keeps its existing defaults and
+# this file is not used there. A Type 3 VM has its own attached Google service
+# account and must use Application Default Credentials through the metadata
+# server. No key file exists on the VM, and none should.
+#
+# What this changes, for the three services that call Google:
+#   - GOOGLE_APPLICATION_CREDENTIALS is set to the empty string. The Google
+#     client libraries treat an empty value as "not set" and fall through to
+#     ADC (metadata server). A missing file path would fail instead.
+#   - the /secrets/gcp.json mount is pointed at /dev/null, so Docker never
+#     creates a directory at the absent host path and the container sees an
+#     inert file rather than a broken key.
+#
+# Compose merges volumes by container path, so engine_state and the other
+# volumes in firm.compose.yml survive; only the gcp.json mount is replaced.
+#
+# Selected by lib.sh's compose_firm when $NS_HOME/.gcp-adc exists, which the
+# Type 3 startup script writes before provisioning. It therefore applies to
+# every later command for that firm (provision, upgrade, rollback, suspend,
+# resume, destroy), not just the first boot.
+
+services:
+  engine:
+    environment:
+      GOOGLE_APPLICATION_CREDENTIALS: ""
+    volumes:
+      - /dev/null:/secrets/gcp.json:ro
+
+  voice:
+    environment:
+      GOOGLE_APPLICATION_CREDENTIALS: ""
+    volumes:
+      - /dev/null:/secrets/gcp.json:ro
+
+  app:
+    environment:
+      GOOGLE_APPLICATION_CREDENTIALS: ""
+    volumes:
+      - /dev/null:/secrets/gcp.json:ro

@@ -7,7 +7,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 // the time left (a stuck one is cut off after PIECE_ATTEMPT_MS and asked
 // again), and the deadline holds.
 vi.hoisted(() => { process.env.TRANSCRIBE_PROVIDER = 'gemini'; });
-vi.mock('@/lib/os/gcp', () => ({ gcpKey: () => ({ project_id: 'proj', client_email: 'x', private_key: 'y' }), gcpToken: async () => 'token' }));
+vi.mock('@/lib/os/gcp', () => ({ gcpConfigured: () => true, gcpKey: () => ({ project_id: 'proj', client_email: 'x', private_key: 'y' }), gcpToken: async () => 'token' }));
 
 import { PIECE_MAX_TOKENS, resetDiarizeState, transcribeDiarized } from '@/lib/os/transcribe';
 

@@ -6,15 +6,21 @@ import { config } from './config.js';
 import { verifyTicket } from './ticket.js';
 import { VoiceSession } from './session.js';
 import { GeminiLiveProvider } from './gemini.js';
+import { healthPayload } from './health.js';
 import { PhoneSession, verifyPhoneTicket } from './phone.js';
 
 let active = 0;
 const UNAUTHORIZED = 'HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n';
 
+// Liveness plus whether this gateway can actually reach Vertex. Traefik routes
+// /voice/ without stripping the prefix, so the public check is /voice/healthz;
+// /healthz stays for container-local probes.
 const server = createServer((req, res) => {
-  if (req.url === '/healthz') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, model: config.liveModel, location: config.gcpLocation, active }));
+  if (req.url === '/healthz' || req.url === '/voice/healthz') {
+    void healthPayload(active).then((body) => {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(body));
+    });
     return;
   }
   res.writeHead(404);

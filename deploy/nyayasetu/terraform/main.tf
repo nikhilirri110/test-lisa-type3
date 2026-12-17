@@ -3,6 +3,12 @@ provider "google" {
   project = var.project_id
   region  = var.region
   zone    = var.zone
+
+  # Customer-owned GCP: Terraform acts as the customer's deployment service
+  # account through short-lived impersonated credentials. The provider refreshes
+  # them itself, so no token or key file ever passes through this configuration.
+  # Managed GCP: null, which keeps using the worker's own attached identity.
+  impersonate_service_account = var.impersonate_service_account != "" ? var.impersonate_service_account : null
 }
 
 locals {
@@ -34,6 +40,16 @@ resource "google_project_service" "secretmanager" {
   disable_on_destroy = false
 }
 
+# Vertex AI serves the live voice agent, call transcription and any Gemini model
+# the firm selects. It must be on before the first VM boots; a deployment needs
+# only serviceusage.services.enable for this, and leaving the API on at destroy
+# time keeps other firms in the same project working.
+resource "google_project_service" "aiplatform" {
+  project            = var.project_id
+  service            = "aiplatform.googleapis.com"
+  disable_on_destroy = false
+}
+
 # Create the firm's base.env secret container.
 resource "google_secret_manager_secret" "base_env" {
   project   = var.project_id
@@ -60,6 +76,16 @@ resource "google_secret_manager_secret_iam_member" "base_env_access" {
   secret_id = google_secret_manager_secret.base_env.secret_id
   role      = "roles/secretmanager.secretAccessor"
   member    = "serviceAccount:${google_service_account.firm_vm.email}"
+}
+
+# The VM's own identity calls Vertex AI with Application Default Credentials.
+# roles/aiplatform.user is the narrowest predefined role that allows generateContent
+# and the Live bidirectional session; nothing broader is granted to the VM.
+resource "google_project_iam_member" "firm_vm_aiplatform" {
+  count   = var.grant_vm_aiplatform_role ? 1 : 0
+  project = var.project_id
+  role    = "roles/aiplatform.user"
+  member  = "serviceAccount:${google_service_account.firm_vm.email}"
 }
 
 # The worker can add and inspect versions only on this firm's base.env secret.
@@ -145,11 +171,14 @@ resource "google_compute_instance" "firm" {
     application = "nyayasetu"
     firm        = replace(var.firm_slug, "-", "_")
     deployment  = "type3"
+    ownership   = var.deployment_ownership
   }
 
   depends_on = [
     google_compute_firewall.firm_web,
     google_compute_firewall.firm_ssh_iap,
-    google_secret_manager_secret_iam_member.base_env_access
+    google_secret_manager_secret_iam_member.base_env_access,
+    google_project_iam_member.firm_vm_aiplatform,
+    google_project_service.aiplatform
   ]
 }

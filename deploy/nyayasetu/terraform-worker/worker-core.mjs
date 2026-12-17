@@ -141,7 +141,9 @@ export function createWorkerCore({ pocketbase, locks, terraform, config, logger 
           lease_expires: '',
         });
         if (!retry && job?.firm_id) {
-          await pocketbase.updateFirm(job.firm_id, { deployment_status: 'failed', status: 'failed' });
+          await pocketbase.updateFirm(job.firm_id, isAccessFailure(code)
+            ? { deployment_status: 'failed', status: 'failed', customer_access_status: 'failed' }
+            : { deployment_status: 'failed', status: 'failed' });
         }
       } catch {
         logger({ event: 'type3_job_failure_persist_failed', job_id: jobId });
@@ -214,7 +216,7 @@ function boundedAttempts(value, fallback) {
   return Number.isInteger(n) && n >= 1 && n <= 10 ? n : fallback;
 }
 
-function safeErrorCode(error) {
+export function safeErrorCode(error) {
   const message = typeof error?.message === 'string' ? error.message : '';
   const known = new Set([
     'invalid_job_or_firm',
@@ -235,19 +237,47 @@ function safeErrorCode(error) {
     'lease_lost',
     'terraform_operation_failed',
     'application_health_timeout',
+    'voice_health_timeout',
+    'voice_credentials_unavailable',
     'pocketbase_auth_failed',
     'application_default_credentials_unavailable',
+    'customer_iam_not_verified',
+    'invalid_service_account_email',
+    'invalid_customer_project_id',
+    'invalid_customer_region',
+    'invalid_customer_zone',
+    'impersonation_denied',
+    'impersonation_failed',
+    'impersonation_unavailable',
+    'customer_project_inaccessible',
+    'customer_project_not_found',
   ]);
   if (
     known.has(message)
     || /^(?:pocketbase_http|gcs_lock_(?:read|content|write|release)|secret_(?:source|version|upload)_http)_[0-9]{3}$/.test(message)
+    || /^(?:impersonation|customer_project)_http_[0-9]{3}$/.test(message)
   ) {
     return message;
   }
   return 'worker_operation_failed';
 }
 
-function isRetryable(code) {
+/** Failures that mean the customer's grant or project is not usable right now. */
+function isAccessFailure(code) {
+  return code === 'impersonation_denied'
+    || code === 'impersonation_failed'
+    || code === 'impersonation_unavailable'
+    || code === 'invalid_service_account_email'
+    || code === 'invalid_customer_project_id'
+    || code === 'invalid_customer_region'
+    || code === 'invalid_customer_zone'
+    || code === 'customer_iam_not_verified'
+    || code === 'customer_project_inaccessible'
+    || code === 'customer_project_not_found'
+    || /^(?:impersonation|customer_project)_http_4[0-9]{2}$/.test(code);
+}
+
+export function isRetryable(code) {
   const permanent = new Set([
     'secret_source_not_configured',
     'secret_source_unavailable',
@@ -258,9 +288,19 @@ function isRetryable(code) {
     'terraform_outputs_invalid',
     'terraform_outputs_missing',
     'invalid_state_prefix',
+    'customer_iam_not_verified',
+    'invalid_service_account_email',
+    'invalid_customer_project_id',
+    'invalid_customer_region',
+    'invalid_customer_zone',
+    'impersonation_denied',
+    'impersonation_failed',
+    'customer_project_inaccessible',
+    'customer_project_not_found',
   ]);
   if (permanent.has(code)) return false;
-  const responseStatus = code.match(/^secret_(?:source|version|upload)_http_(\d{3})$/)?.[1];
+  const responseStatus = code.match(/^secret_(?:source|version|upload)_http_(\d{3})$/)?.[1]
+    || code.match(/^(?:impersonation|customer_project)_http_(\d{3})$/)?.[1];
   if (responseStatus && responseStatus[0] === '4' && responseStatus !== '429') return false;
   return true;
 }

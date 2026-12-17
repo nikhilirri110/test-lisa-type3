@@ -35,6 +35,11 @@ $projectRolePermissions = @(
     'serviceusage.services.enable'
     'serviceusage.services.list'
     'resourcemanager.projects.get'
+    # The firm VM identity gets roles/aiplatform.user (voice, transcription,
+    # Gemini) through google_project_iam_member, which needs these two. They are
+    # project-level IAM rights, so review this role before granting it.
+    'resourcemanager.projects.getIamPolicy'
+    'resourcemanager.projects.setIamPolicy'
 )
 
 $secretRolePermissions = @(

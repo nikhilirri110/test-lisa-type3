@@ -107,10 +107,23 @@ PUBLIC_IP="$(curl -fsS \
 export NS_HOME
 export NS_TRAEFIK=councilgpt-traefik-1
 export NS_DOMAIN_ROOT="$(printf '%s' "$PUBLIC_IP" | tr '.' '-').sslip.io"
-export GOOGLE_APPLICATION_CREDENTIALS=
-export GCP_JSON_HOST_PATH=/dev/null
 export GCP_PROJECT="$PROJECT_ID"
 export GEMINI_PROJECT="$PROJECT_ID"
+
+# Google Cloud authentication on this VM: the attached per-firm service account
+# through Application Default Credentials. There is no key file here, and the
+# shared firm Compose file's gcp.json mount/env is replaced by
+# firm.type3.compose.yml, which lib.sh selects because of this marker. Setting
+# GCP_JSON_HOST_PATH or a credentials path here would have no effect: the
+# Compose override is what the containers actually receive.
+printf 'adc\n' >"$NS_HOME/.gcp-adc"
+chmod 600 "$NS_HOME/.gcp-adc"
+
+# An earlier attempt on this VM may have let Docker create an empty directory
+# where the key file was expected. Remove it; the override no longer mounts it.
+if [ -d "$NS_HOME/secrets/gcp.json" ] && [ -z "$(ls -A "$NS_HOME/secrets/gcp.json" 2>/dev/null)" ]; then
+  rmdir "$NS_HOME/secrets/gcp.json"
+fi
 
 # Standalone reverse proxy for this dedicated firm VM.
 mkdir -p "$NS_HOME/traefik/letsencrypt"
@@ -237,6 +250,26 @@ then
   exit 1
 fi
 
+# Voice gateway readiness. The worker checks this again from outside and owns
+# the deployment status; this pass leaves the reason in
+# /var/log/nyayasetu-startup.log and records the verdict below, so an
+# unhealthy voice gateway is never reported as a clean deployment.
+VOICE_HEALTH="unknown"
+VOICE_BODY=""
+for _ in $(seq 1 60); do
+  VOICE_BODY="$(curl -fsS --max-time 10 "https://$FIRM_SLUG.$NS_DOMAIN_ROOT/voice/healthz" 2>/dev/null || true)"
+  if printf '%s' "$VOICE_BODY" | jq -e '.ok == true and .credentials == "ok"' >/dev/null 2>&1; then
+    VOICE_HEALTH="healthy"
+    break
+  fi
+  sleep 5
+done
+if [ "$VOICE_HEALTH" = "healthy" ]; then
+  echo "Voice gateway healthy: Application Default Credentials accepted."
+else
+  echo "[WARN] Voice gateway health check did not pass: $${VOICE_BODY:-no response from /voice/healthz}"
+fi
+
 # Record deployment details without printing secret values.
 cat > "$NS_HOME/deployment-result.txt" <<RESULT
 firm_slug=$FIRM_SLUG
@@ -244,6 +277,7 @@ version=$VERSION
 public_ip=$PUBLIC_IP
 domain=$FIRM_SLUG.$NS_DOMAIN_ROOT
 url=https://$FIRM_SLUG.$NS_DOMAIN_ROOT
+voice=$VOICE_HEALTH
 RESULT
 
 chmod 600 "$NS_HOME/deployment-result.txt"
